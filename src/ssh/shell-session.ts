@@ -1,10 +1,10 @@
 import { Client } from 'ssh2';
-import type { ClientChannel, ConnectConfig } from 'ssh2';
+import type { ClientChannel, ConnectConfig, SFTPWrapper } from 'ssh2';
 import { EventEmitter } from 'events';
 import { StringDecoder } from 'string_decoder';
 import { config } from '../config.js';
 import type { Connection } from '../queue/types.js';
-import { HANDSHAKE_LINE, parseHandshake, sq } from './shell-protocol.js';
+import { HANDSHAKE_LINE, PTY_HANDSHAKE_LINE, parseHandshake, sq } from './shell-protocol.js';
 
 export function dbg(connectionId: string, msg: string, data?: string): void {
   if (!config.debugSsh) return;
@@ -38,11 +38,13 @@ export class ShellSession extends EventEmitter {
     readonly connectionId: string,
     readonly client: Client,
     private readonly stream: ClientChannel,
+    readonly pty: boolean,
   ) {
     super();
   }
 
-  // Connect, open a no-PTY shell and wait for its handshake.
+  // Connect, open the shell (no PTY unless the connection asks for one) and
+  // wait for its handshake.
   static open(conn: Connection): Promise<ShellSession> {
     return new Promise((resolve, reject) => {
       const client = new Client();
@@ -73,14 +75,16 @@ export class ShellSession extends EventEmitter {
       });
 
       client.once('ready', () => {
-        // false = no PTY allocation.
-        // Without a PTY there is no terminal driver to echo input back,
-        // which means our sentinel can only appear in the stream when we
-        // deliberately write it — never as part of a command echo.
-        client.shell(false, (err, stream) => {
+        // Default: no PTY allocation. Without a PTY there is no terminal driver
+        // to echo input back, so our sentinel can only appear in the stream when
+        // we deliberately write it — never as part of a command echo.
+        // PTY connections (for tools that need a terminal) turn echo off in the
+        // handshake and use a wrapper that resets the terminal after each command.
+        const window = conn.pty ? { term: config.ptyTerm, cols: config.ptyCols, rows: config.ptyRows } : false;
+        client.shell(window, (err, stream) => {
           if (err) return failSetup(err);
 
-          const created = new ShellSession(conn.id, client, stream);
+          const created = new ShellSession(conn.id, client, stream, conn.pty);
           session = created;
           const decoder = new StringDecoder('utf8');
           let handshake = '';
@@ -120,7 +124,7 @@ export class ShellSession extends EventEmitter {
             readyMs,
           );
 
-          stream.write(HANDSHAKE_LINE);
+          stream.write(conn.pty ? PTY_HANDSHAKE_LINE : HANDSHAKE_LINE);
         });
       });
 
@@ -197,6 +201,36 @@ export class ShellSession extends EventEmitter {
 
         if (opts.stdin !== undefined) ch.end(opts.stdin);
         else ch.end();
+      });
+    });
+  }
+
+  // Open an SFTP subsystem channel for a file transfer.
+  //
+  // Independent of the persistent shell and of the side exec channels, so a
+  // transfer neither disturbs the shell's cwd/env nor waits for a running
+  // command. Not cached: close() destroys the client underneath it, so each
+  // transfer takes a fresh wrapper and ends it when done.
+  sftp(): Promise<SFTPWrapper> {
+    return new Promise((resolve, reject) => {
+      if (this.closed) return reject(new Error('[ssh] session is closed'));
+
+      // A session whose TCP connection has died silently never answers the
+      // subsystem request, so bound the wait rather than hanging the caller
+      // until keepalive notices.
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        reject(new Error('[ssh] SFTP channel did not open — the session may be stale; reconnect and retry'));
+      }, config.sshReadyTimeoutMs);
+
+      this.client.sftp((err, sftp) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) return reject(err);
+        resolve(sftp);
       });
     });
   }

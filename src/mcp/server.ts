@@ -1,8 +1,27 @@
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { createReadStream } from 'fs';
+import { basename, posix } from 'path';
 import { z } from 'zod';
+import { config } from '../config.js';
+import {
+  ingestBuffer,
+  ingestStream,
+  looksTextual,
+  readFileBytes,
+  removeFile,
+  resolveLocalPath,
+} from '../files/store.js';
 import { queue, TERMINAL_STATUSES } from '../queue/queue.js';
-import { listConnections, getToken, listTokens, createConnection } from '../queue/store.js';
-import type { Token } from '../queue/types.js';
+import {
+  listConnections,
+  getToken,
+  listTokens,
+  createConnection,
+  getStoredFile,
+  listStoredFiles,
+} from '../queue/store.js';
+import { TERMINAL_TRANSFER_STATUSES, transfers } from '../transfer/index.js';
+import type { Token, Transfer } from '../queue/types.js';
 
 // Factory — each transport connection gets its own McpServer instance.
 // The SDK does not allow a single McpServer to connect to more than one transport.
@@ -54,6 +73,19 @@ LONG-RUNNING COMMANDS
 - To stop a running command yourself, call vigil_cancel (SIGINT, then SIGTERM, then SIGKILL).
 - The operator can also Stop a command at any time. error.reason is then STOPPED (or TIMEOUT).
 
+PTY CONNECTIONS
+---------------
+Connections with pty: true (see vigil_list_connections) run their persistent shell in a real
+terminal, for tools that need one (asciinema rec, script, anything negotiating terminal modes).
+cwd/env carry over between commands exactly as on other connections. Differences:
+- stdout and stderr are merged into output (stderr is empty); output passes through a terminal,
+  so pagers may kick in (use --no-pager / PAGER=cat) and progress bars redraw.
+- No line of a command may exceed 3900 bytes (terminal line limit) — use a script file instead.
+- vigil_send_input types into the terminal: newline = Enter, eof = Ctrl+D.
+- Runs are not tracked on the host, so a command in flight when Vigil restarts or the connection
+  drops is not recovered (error.reason SERVER_RESTART / CONNECTION_ERROR).
+Only use a PTY connection when a command needs a terminal.
+
 INTERACTIVE PROMPTS
 -------------------
 Prefer non-interactive flags (apt-get -y, --yes, --non-interactive, heredocs). If a command
@@ -64,6 +96,25 @@ waiting_for_input.prompt and recent_output, plus input_mode:
   propose to send, then call vigil_send_input. The request appears in Vigil for one-click
   approval; follow it in input_requests (PENDING → SENT / REJECTED / EXPIRED).
 Never send passwords or secrets as input — ask the operator to type those in Vigil.
+
+MOVING FILES
+------------
+Do not write files with shell heredocs (cat > f <<'EOF') or read them with \`cat\`.
+Use the transfer tools: nothing has to be escaped or split across commands, output
+caps don't truncate anything, binary survives, and the destination is replaced
+atomically (a failed or cancelled upload leaves the old file intact).
+- vigil_upload sends a file. Pass content inline for a script or config you wrote,
+  file_id for something already in the Vigil store, or local_path for a file on the
+  Vigil server. Set mode: "0755" for an executable. Overwriting an existing file
+  requires overwrite: true, and the call tells you what is there first.
+- vigil_download fetches a file into the Vigil store. When it completes you get the
+  text back inline if the file is textual and small; otherwise read it from the
+  resource vigil://file/<file_id>.
+- vigil_list_files shows what is in the store, including files the operator dropped
+  into the web UI for you to deploy.
+- Transfers need operator approval just like commands (unless the connection
+  auto-approves), so follow them with vigil_transfer_status — and they run on their
+  own SFTP channel, so a transfer does not wait for a running command.
 
 TOKEN STATUSES
 --------------
@@ -91,6 +142,41 @@ IMPORTANT BEHAVIOURS
   })
 );
 
+// ─── Resource: stored file contents ───────────────────────────────────────────
+// Lets a client read a file in the Vigil store without spending a tool call —
+// the whole file, in one read, text or binary.
+
+mcpServer.registerResource(
+  'vigil-file',
+  new ResourceTemplate('vigil://file/{id}', {
+    list: async () => ({
+      resources: listStoredFiles(50).map((f) => ({
+        uri:         `vigil://file/${f.id}`,
+        name:        f.name,
+        description: `${f.size} bytes, ${f.origin.toLowerCase()}${f.remote_path ? ` from ${f.remote_path}` : ''}`,
+        mimeType:    f.mime,
+      })),
+    }),
+  }),
+  { description: 'Contents of a file in the Vigil store (see vigil_list_files).' },
+  async (uri, { id }) => {
+    const fileId = Array.isArray(id) ? id[0] : id;
+    const file = getStoredFile(String(fileId));
+    if (!file) throw new Error(`No file ${fileId} in the Vigil store`);
+
+    const bytes = await readFileBytes(file.id);
+    const mimeType = file.mime ?? 'application/octet-stream';
+
+    if (looksTextual(file.mime)) {
+      const text = bytes.toString('utf8');
+      if (!text.includes('\uFFFD')) {
+        return { contents: [{ uri: uri.href, mimeType, text }] };
+      }
+    }
+    return { contents: [{ uri: uri.href, mimeType, blob: bytes.toString('base64') }] };
+  }
+);
+
 // ─── Tool: list connections ───────────────────────────────────────────────────
 
 mcpServer.tool(
@@ -107,6 +193,8 @@ mcpServer.tool(
       status:             c.status,
       auto_approve:       c.auto_approve,
       auto_approve_input: c.auto_approve_input,
+      auto_approve_transfer: c.auto_approve_transfer,
+      pty:                c.pty,
     }));
 
     return {
@@ -197,6 +285,8 @@ IMPORTANT:
   Set fatal: false for commands where failure is expected or acceptable (e.g. mkdir -p).
 - Long-running commands are fine: there is no timeout unless you set timeout_seconds.
 - Prefer non-interactive flags; if a command prompts for input, see vigil_send_input.
+- Tools that need a real terminal (asciinema rec, script) must run on a connection with pty: true.
+  See PTY CONNECTIONS in vigil://guide.
 - After calling this, use vigil_wait (or vigil_poll) with the returned token_id to follow progress.`,
   {
     connection_id: z.string().describe('ID of the target SSH connection from vigil_list_connections'),
@@ -382,6 +472,228 @@ mcpServer.tool(
   }
 );
 
+// ─── Tool: upload ─────────────────────────────────────────────────────────────
+
+mcpServer.tool(
+  'vigil_upload',
+  `Put a file on a remote host over SFTP. Use this instead of writing files with
+shell heredocs (cat > file <<'EOF') — the content never has to be escaped, never
+has to be split across commands, and the destination is replaced atomically.
+
+Give the content exactly one of three ways:
+- content    — the file body, inline. The normal choice for a script or config you
+               are writing yourself. Set encoding: "base64" for binary.
+- local_path — a path on the Vigil server's own filesystem. Only works for
+               directories the operator allowlisted in FILE_LOCAL_ROOTS.
+- file_id    — a file already in the Vigil store (one the operator dropped into
+               the UI, or one vigil_download fetched earlier). See vigil_list_files.
+
+The transfer needs operator approval unless the connection auto-approves, so it
+comes back PENDING_APPROVAL: call vigil_transfer_status to follow it.
+
+Overwriting is deliberate: if the destination already exists the call fails and
+tells you its size and mtime. Pass overwrite: true only if replacing it is what
+you intend.`,
+  {
+    connection_id: z.string().describe('Connection ID from vigil_list_connections'),
+    remote_path:   z.string().describe('Absolute destination path on the host, or ~/… (e.g. /opt/app/deploy.sh)'),
+    content:       z.string().optional().describe('File body, inline. Mutually exclusive with local_path and file_id.'),
+    encoding:      z.enum(['utf8', 'base64']).optional().describe('How `content` is encoded (default utf8)'),
+    local_path:    z.string().optional().describe("A path on the Vigil server's filesystem (needs FILE_LOCAL_ROOTS)"),
+    file_id:       z.string().optional().describe('ID of a file already in the Vigil store'),
+    mode:          z.string().optional().describe('Octal permissions to set, e.g. "0755" for an executable script'),
+    overwrite:     z.boolean().optional().describe('Replace the destination if it already exists (default false)'),
+    create_dirs:   z.boolean().optional().describe('Create missing parent directories (default false)'),
+    description:   z.string().optional().describe('Why this file is being sent — the operator reads this'),
+  },
+  async ({ connection_id, remote_path, content, encoding, local_path, file_id, mode, overwrite, create_dirs, description }) => {
+    try {
+      const sources = [content !== undefined, local_path !== undefined, file_id !== undefined]
+        .filter(Boolean).length;
+      if (sources !== 1) {
+        return toolError('Give exactly one of content, local_path or file_id.');
+      }
+
+      const name = remoteBasename(remote_path);
+      let stored;
+      // True when this call put the bytes in the store, so a refused request
+      // can take them back out instead of leaving an orphan behind.
+      let ingested = false;
+
+      if (content !== undefined) {
+        const buf = Buffer.from(content, encoding === 'base64' ? 'base64' : 'utf8');
+        if (buf.length > config.fileInlineMaxBytes) {
+          return toolError(
+            `content is ${buf.length} bytes, over the ${config.fileInlineMaxBytes}-byte inline limit. `
+            + 'Use local_path for a file on the Vigil server, or ask the operator to drop it into the Vigil UI '
+            + 'and pass the file_id from vigil_list_files.',
+          );
+        }
+        stored = await ingestBuffer(buf, name, { origin: 'INLINE' });
+        ingested = true;
+      } else if (local_path !== undefined) {
+        const resolved = resolveLocalPath(local_path);
+        stored = await ingestStream(
+          createReadStream(resolved),
+          basename(resolved) || name,
+          { origin: 'LOCAL_PATH' },
+        );
+        ingested = true;
+      } else {
+        stored = getStoredFile(file_id!);
+        if (!stored) return toolError(`No file ${file_id} in the Vigil store — call vigil_list_files.`);
+      }
+
+      let transfer;
+      try {
+        transfer = await transfers.request({
+          direction: 'UPLOAD',
+          connection_id,
+          remote_path,
+          file_id:     stored.id,
+          mode,
+          overwrite,
+          create_dirs,
+          description,
+        }, 'AI');
+      } catch (err) {
+        if (ingested) await removeFile(stored.id).catch(() => {});
+        throw err;
+      }
+
+      return toolOk({
+        ...transferResponse(transfer),
+        file: { id: stored.id, name: stored.name, size: stored.size, sha256: stored.sha256 },
+      });
+    } catch (err) {
+      return toolError(String(err).replace(/^Error:\s*/, ''));
+    }
+  }
+);
+
+// ─── Tool: download ───────────────────────────────────────────────────────────
+
+mcpServer.tool(
+  'vigil_download',
+  `Fetch a file from a remote host over SFTP into the Vigil file store. Use this
+instead of \`cat\`-ing a file through a command: the whole file arrives intact,
+it is not truncated at the output cap, and binary survives.
+
+Needs operator approval unless the connection auto-approves, so follow it with
+vigil_transfer_status. Once COMPLETED the status call returns the file's id,
+size and sha256, plus its text when the file is textual and small enough. The
+full bytes are always readable at the resource vigil://file/<file_id>, and the
+operator can download it from the Vigil UI.`,
+  {
+    connection_id: z.string().describe('Connection ID from vigil_list_connections'),
+    remote_path:   z.string().describe('Absolute path on the host, or ~/… (one file, not a directory)'),
+    description:   z.string().optional().describe('Why this file is needed — the operator reads this'),
+  },
+  async ({ connection_id, remote_path, description }) => {
+    try {
+      const transfer = await transfers.request({
+        direction:   'DOWNLOAD',
+        connection_id,
+        remote_path,
+        file_id:     '',
+        description,
+      }, 'AI');
+
+      return toolOk(await transferResponseWithContent(transfer));
+    } catch (err) {
+      return toolError(String(err).replace(/^Error:\s*/, ''));
+    }
+  }
+);
+
+// ─── Tool: list files ─────────────────────────────────────────────────────────
+
+mcpServer.tool(
+  'vigil_list_files',
+  `List the files in the Vigil store: ones the operator dropped into the web UI
+for you to deploy, ones you sent inline, and ones vigil_download fetched.
+Pass a file_id from here to vigil_upload to send it to a host, or read a file's
+contents from the resource vigil://file/<id>.`,
+  {
+    limit: z.number().int().min(1).max(200).optional().describe('Maximum files to return (default 50)'),
+  },
+  async ({ limit }) => {
+    try {
+      const files = listStoredFiles(limit ?? 50).map((f) => ({
+        file_id:      f.id,
+        name:         f.name,
+        size:         f.size,
+        sha256:       f.sha256,
+        mime:         f.mime,
+        origin:       f.origin,
+        remote_path:  f.remote_path,
+        resource_uri: `vigil://file/${f.id}`,
+        created_at:   f.created_at,
+      }));
+      return toolOk({ files, count: files.length });
+    } catch (err) {
+      return toolError(String(err));
+    }
+  }
+);
+
+// ─── Tool: transfer status ────────────────────────────────────────────────────
+
+mcpServer.tool(
+  'vigil_transfer_status',
+  `Check a file transfer. Pass wait_seconds to block until it changes state
+(like vigil_wait does for commands) instead of polling in a loop.
+
+Terminal statuses: COMPLETED, FAILED, REJECTED, STOPPED. For a completed
+download the response carries the stored file's id, size and sha256, and its
+text when the file is textual and small enough.`,
+  {
+    transfer_id:  z.string().describe('Transfer ID returned by vigil_upload or vigil_download'),
+    wait_seconds: z.number().int().min(1).max(50).optional().describe('Block up to this long waiting for a change'),
+  },
+  async ({ transfer_id, wait_seconds }) => {
+    try {
+      let transfer = transfers.get(transfer_id);
+      if (!transfer) return toolError(`Transfer not found: ${transfer_id}`);
+
+      if (wait_seconds && !TERMINAL_TRANSFER_STATUSES.includes(transfer.status)) {
+        await transfers.waitForChange(transfer_id, wait_seconds * 1000);
+        transfer = transfers.get(transfer_id) ?? transfer;
+      }
+
+      const payload = await transferResponseWithContent(transfer);
+      const failed  = transfer.status === 'FAILED' || transfer.status === 'STOPPED';
+      return failed ? { ...toolOk(payload), isError: true } : toolOk(payload);
+    } catch (err) {
+      return toolError(String(err));
+    }
+  }
+);
+
+// ─── Tool: cancel transfer ────────────────────────────────────────────────────
+
+mcpServer.tool(
+  'vigil_cancel_transfer',
+  `Cancel a file transfer. A transfer still awaiting approval is withdrawn; one
+in flight is aborted, and for an upload the destination keeps its previous
+contents (nothing is written there until the whole file has arrived).`,
+  {
+    transfer_id: z.string().describe('Transfer ID to cancel'),
+    reason:      z.string().optional().describe('Optional reason, shown to the operator'),
+  },
+  async ({ transfer_id, reason }) => {
+    try {
+      const transfer = await transfers.stop(transfer_id, 'AI');
+      return toolOk({
+        ...transferResponse(transfer),
+        message: reason ? `Cancelled: ${reason}` : 'Transfer cancelled.',
+      });
+    } catch (err) {
+      return toolError(String(err).replace(/^Error:\s*/, ''));
+    }
+  }
+);
+
 } // end registerAll
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -436,4 +748,105 @@ function tokenResponse(token: Token) {
       }, null, 2),
     }],
   };
+}
+
+// ─── File transfer helpers ────────────────────────────────────────────────────
+
+function toolOk(payload: unknown) {
+  return { content: [{ type: 'text' as const, text: JSON.stringify(payload, null, 2) }] };
+}
+
+function toolError(message: string) {
+  return {
+    isError: true,
+    content: [{ type: 'text' as const, text: JSON.stringify({ error: message }, null, 2) }],
+  };
+}
+
+function remoteBasename(p: string): string {
+  return posix.basename(p.replace(/\/+$/, '')) || 'file';
+}
+
+function transferResponse(transfer: Transfer) {
+  const terminal = TERMINAL_TRANSFER_STATUSES.includes(transfer.status);
+
+  let hint: string | undefined;
+  switch (transfer.status) {
+    case 'PENDING_APPROVAL':
+      hint = 'Awaiting operator approval in Vigil. Tell the operator what this file is for, '
+           + 'then call vigil_transfer_status with wait_seconds.';
+      break;
+    case 'APPROVED':
+    case 'RUNNING':
+      hint = 'Transfer in progress. Call vigil_transfer_status with wait_seconds.';
+      break;
+    case 'REJECTED':
+      hint = 'The operator rejected this transfer — see error.human_note. Do not simply retry.';
+      break;
+    case 'FAILED':
+      hint = 'The transfer failed — see error. Shell state on the host is untouched.';
+      break;
+    case 'STOPPED':
+      hint = 'The transfer was cancelled. For an upload the destination still holds its previous contents.';
+      break;
+    default:
+      hint = undefined;
+  }
+
+  return {
+    transfer_id:   transfer.id,
+    direction:     transfer.direction,
+    status:        transfer.status,
+    is_terminal:   terminal,
+    connection_id: transfer.connection_id,
+    remote_path:   transfer.resolved_remote_path ?? transfer.remote_path,
+    file_name:     transfer.file_name,
+    mode:          transfer.mode,
+    bytes_done:    transfer.bytes_done,
+    bytes_total:   transfer.bytes_total,
+    overwrote:     transfer.direction === 'UPLOAD' ? Boolean(transfer.remote_before) : undefined,
+    error:         transfer.error,
+    hint,
+  };
+}
+
+// As transferResponse, plus the stored file for a finished download — including
+// its text when the file is textual and fits the inline cap, so a config comes
+// back complete in one call rather than being read out through commands.
+async function transferResponseWithContent(transfer: Transfer) {
+  const base = transferResponse(transfer);
+  if (transfer.status !== 'COMPLETED' || !transfer.file_id) return base;
+
+  const file = getStoredFile(transfer.file_id);
+  if (!file) return base;
+
+  const info = {
+    file_id:      file.id,
+    name:         file.name,
+    size:         file.size,
+    sha256:       file.sha256,
+    mime:         file.mime,
+    resource_uri: `vigil://file/${file.id}`,
+  };
+
+  if (!looksTextual(file.mime) || file.size > config.fileInlineMaxBytes) {
+    return {
+      ...base,
+      file: info,
+      note: looksTextual(file.mime)
+        ? `File is ${file.size} bytes, over the ${config.fileInlineMaxBytes}-byte inline limit — `
+          + `read it from ${info.resource_uri}, or ask the operator to fetch it from the Vigil UI.`
+        : `File is ${file.mime ?? 'binary'} — read it from ${info.resource_uri} if you need the bytes.`,
+    };
+  }
+
+  const buf  = await readFileBytes(file.id);
+  const text = buf.toString('utf8');
+
+  // A replacement char means the bytes weren't valid UTF-8 after all.
+  if (text.includes('\uFFFD')) {
+    return { ...base, file: info, note: `File is not valid UTF-8 — read it from ${info.resource_uri}.` };
+  }
+
+  return { ...base, file: { ...info, text } };
 }

@@ -102,6 +102,8 @@ export interface Connection {
   auth_type:          'key' | 'password'
   auto_approve:       boolean
   auto_approve_input: boolean
+  auto_approve_transfer: boolean
+  pty:                boolean
   status:             'CONNECTED' | 'DISCONNECTED' | 'ERROR'
   error?:             string
   last_connected_at?: string
@@ -122,4 +124,69 @@ export interface InputPayload {
   newline: boolean
   eof:     boolean
   secret:  boolean
+}
+
+// ─── File transfer ───────────────────────────────────────────────────────────
+
+export type TransferDirection = 'UPLOAD' | 'DOWNLOAD'
+
+export type TransferStatus =
+  | 'PENDING_APPROVAL' | 'APPROVED' | 'RUNNING'
+  | 'COMPLETED' | 'REJECTED' | 'FAILED' | 'STOPPED'
+
+export type FileOrigin = 'OPERATOR' | 'INLINE' | 'LOCAL_PATH' | 'DOWNLOAD'
+
+export interface StoredFile {
+  id:             string
+  name:           string
+  size:           number
+  sha256:         string
+  mime?:          string
+  origin:         FileOrigin
+  connection_id?: string
+  remote_path?:   string
+  created_at:     string
+}
+
+export interface RemoteStat {
+  size:   number
+  mtime:  string
+  mode:   string
+  is_dir: boolean
+}
+
+export interface Transfer {
+  id:            string
+  direction:     TransferDirection
+  connection_id: string
+  source:        'AI' | 'HUMAN'
+  description?:  string
+  status:        TransferStatus
+  file_id?:      string
+  file_name:     string
+  remote_path:   string
+  resolved_remote_path?: string
+  mode?:         string
+  overwrite:     boolean
+  create_dirs:   boolean
+  bytes_total?:  number
+  bytes_done:    number
+  remote_before?: RemoteStat | null
+  error?:        TokenError
+  created_at:    string
+  updated_at:    string
+  approved_at?:  string
+  completed_at?: string
+}
+
+// POST /api/transfers body.
+export interface TransferPayload {
+  direction:    TransferDirection
+  connection_id: string
+  remote_path:  string
+  file_id?:     string
+  mode?:        string
+  overwrite?:   boolean
+  create_dirs?: boolean
+  description?: string
 }

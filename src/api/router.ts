@@ -1,6 +1,8 @@
 import { Router } from 'express';
 import { Client } from 'ssh2';
 import type { ConnectConfig } from 'ssh2';
+import { config } from '../config.js';
+import { ingestStream, readStream, removeFile } from '../files/store.js';
 import { queue } from '../queue/queue.js';
 import {
   listTokens,
@@ -10,8 +12,12 @@ import {
   createConnection,
   updateConnection,
   deleteConnection,
+  getStoredFile,
+  listStoredFiles,
 } from '../queue/store.js';
 import { sshRegistry } from '../ssh/index.js';
+import { transfers } from '../transfer/index.js';
+import type { TransferDirection, TransferStatus } from '../queue/types.js';
 
 const router = Router();
 
@@ -105,11 +111,11 @@ router.get('/connections', (_req, res) => {
 
 router.post('/connections', (req, res) => {
   try {
-    const { name, host, port = 22, username, auth_type, private_key, password, auto_approve = false, auto_approve_input = false } = req.body as Record<string, any>;
+    const { name, host, port = 22, username, auth_type, private_key, password, auto_approve = false, auto_approve_input = false, auto_approve_transfer = false, pty = false } = req.body as Record<string, any>;
     if (!name || !host || !username || !auth_type) {
       return res.status(400).json({ error: 'Missing required fields: name, host, username, auth_type' });
     }
-    const conn = createConnection({ name, host, port: Number(port), username, auth_type, private_key, password, auto_approve: Boolean(auto_approve), auto_approve_input: Boolean(auto_approve_input) });
+    const conn = createConnection({ name, host, port: Number(port), username, auth_type, private_key, password, auto_approve: Boolean(auto_approve), auto_approve_input: Boolean(auto_approve_input), auto_approve_transfer: Boolean(auto_approve_transfer), pty: Boolean(pty) });
     queue.emit('connection:created', sanitize(conn));
     res.status(201).json(sanitize(conn));
   } catch (err) {
@@ -136,10 +142,12 @@ router.put('/connections/:id', async (req, res) => {
     const conn = getConnection(req.params.id);
     if (!conn) return res.status(404).json({ error: 'Connection not found' });
 
-    const { name, host, port, username, auth_type, private_key, password, auto_approve, auto_approve_input } = req.body as Record<string, any>;
+    const { name, host, port, username, auth_type, private_key, password, auto_approve, auto_approve_input, auto_approve_transfer, pty } = req.body as Record<string, any>;
 
-    // Only credential/target changes need a fresh session — toggles don't.
-    const needsReconnect = [host, port, username, auth_type, private_key, password].some((v) => v !== undefined && v !== '');
+    // Credential/target changes need a fresh session, and so does switching the
+    // shell in or out of a PTY — the approval toggles don't.
+    const needsReconnect = [host, port, username, auth_type, private_key, password].some((v) => v !== undefined && v !== '')
+      || (pty !== undefined && Boolean(pty) !== conn.pty);
     if (needsReconnect && sshRegistry.isConnected(req.params.id)) {
       await sshRegistry.disconnect(req.params.id);
     }
@@ -152,6 +160,8 @@ router.put('/connections/:id', async (req, res) => {
     if (auth_type   !== undefined) patch.auth_type   = auth_type;
     if (auto_approve !== undefined) patch.auto_approve = Boolean(auto_approve);
     if (auto_approve_input !== undefined) patch.auto_approve_input = Boolean(auto_approve_input);
+    if (auto_approve_transfer !== undefined) patch.auto_approve_transfer = Boolean(auto_approve_transfer);
+    if (pty !== undefined) patch.pty = Boolean(pty);
     if (private_key)               patch.private_key  = private_key;
     if (password)                  patch.password     = password;
 
@@ -216,6 +226,140 @@ router.post('/connections/:id/disconnect', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     res.status(400).json({ error: String(err) });
+  }
+});
+
+// ─── Files ────────────────────────────────────────────────────────────────────
+// The Vigil file store. Upload is a raw PUT rather than multipart: express.json()
+// only parses JSON content types, so an octet-stream body arrives with `req`
+// still readable and streams straight to disk — no multipart dependency, and
+// nothing buffered in memory.
+
+router.get('/files', (_req, res) => {
+  res.json(listStoredFiles());
+});
+
+// Static route before any /files/:id route. Tells the UI what vigil_upload
+// will accept as a local_path, rather than leaving the operator to guess.
+router.get('/files/local-roots', (_req, res) => {
+  res.json({ roots: config.fileLocalRoots, max_bytes: config.fileMaxBytes });
+});
+
+router.put('/files', async (req, res) => {
+  try {
+    const name = String(req.query.name ?? '').trim();
+    if (!name) return res.status(400).json({ error: 'Missing ?name= query parameter' });
+
+    const file = await ingestStream(req, name, { origin: 'OPERATOR' });
+    queue.emit('file:created', file);
+    res.status(201).json(file);
+  } catch (err) {
+    res.status(400).json({ error: String(err).replace(/^Error:\s*/, '') });
+  }
+});
+
+router.get('/files/:id/content', (req, res) => {
+  const file = getStoredFile(req.params.id);
+  if (!file) return res.status(404).json({ error: 'File not found' });
+
+  res.setHeader('Content-Type', file.mime ?? 'application/octet-stream');
+  res.setHeader('Content-Length', String(file.size));
+  res.setHeader('Content-Disposition', `attachment; filename="${file.name.replace(/"/g, '')}"`);
+
+  const stream = readStream(file.id);
+  stream.on('error', () => {
+    if (!res.headersSent) res.status(500).json({ error: 'File bytes are missing from the store' });
+    else res.destroy();
+  });
+  stream.pipe(res);
+});
+
+router.delete('/files/:id', async (req, res) => {
+  try {
+    const file = getStoredFile(req.params.id);
+    if (!file) return res.status(404).json({ error: 'File not found' });
+
+    await removeFile(req.params.id);
+    queue.emit('file:deleted', { id: req.params.id });
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(400).json({ error: String(err) });
+  }
+});
+
+// ─── Transfers ────────────────────────────────────────────────────────────────
+
+router.get('/transfers', (req, res) => {
+  const status = req.query.status as string | undefined;
+  res.json(transfers.list(status ? [status as TransferStatus] : undefined));
+});
+
+router.get('/transfers/:id', (req, res) => {
+  const transfer = transfers.get(req.params.id);
+  if (!transfer) return res.status(404).json({ error: 'Transfer not found' });
+  res.json(transfer);
+});
+
+// Operator-initiated, so it runs without waiting for an approval.
+router.post('/transfers', async (req, res) => {
+  try {
+    const {
+      direction, connection_id, remote_path, file_id,
+      mode, overwrite = false, create_dirs = false, description,
+    } = (req.body ?? {}) as Record<string, any>;
+
+    if (direction !== 'UPLOAD' && direction !== 'DOWNLOAD') {
+      return res.status(400).json({ error: "direction must be 'UPLOAD' or 'DOWNLOAD'" });
+    }
+    if (!connection_id || !remote_path) {
+      return res.status(400).json({ error: 'Missing required fields: connection_id, remote_path' });
+    }
+    if (direction === 'UPLOAD' && !file_id) {
+      return res.status(400).json({ error: 'An upload needs file_id — the file in the Vigil store to send' });
+    }
+
+    const transfer = await transfers.request({
+      direction:   direction as TransferDirection,
+      connection_id,
+      remote_path: String(remote_path),
+      file_id:     String(file_id ?? ''),
+      mode:        mode ? String(mode) : undefined,
+      overwrite:   Boolean(overwrite),
+      create_dirs: Boolean(create_dirs),
+      description: description ? String(description) : undefined,
+    }, 'HUMAN');
+
+    res.status(201).json(transfer);
+  } catch (err) {
+    res.status(400).json({ error: String(err).replace(/^Error:\s*/, '') });
+  }
+});
+
+router.post('/transfers/:id/approve', async (req, res) => {
+  try {
+    const transfer = await transfers.approve(req.params.id);
+    res.json({ ok: true, transfer });
+  } catch (err) {
+    res.status(400).json({ error: String(err).replace(/^Error:\s*/, '') });
+  }
+});
+
+router.post('/transfers/:id/reject', (req, res) => {
+  try {
+    const { note } = (req.body ?? {}) as Record<string, any>;
+    const transfer = transfers.reject(req.params.id, note ? String(note) : undefined);
+    res.json({ ok: true, transfer });
+  } catch (err) {
+    res.status(400).json({ error: String(err).replace(/^Error:\s*/, '') });
+  }
+});
+
+router.post('/transfers/:id/stop', async (req, res) => {
+  try {
+    const transfer = await transfers.stop(req.params.id, 'HUMAN');
+    res.json({ ok: true, transfer });
+  } catch (err) {
+    res.status(400).json({ error: String(err).replace(/^Error:\s*/, '') });
   }
 });
 

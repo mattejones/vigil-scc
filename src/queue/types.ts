@@ -141,6 +141,8 @@ export interface Connection {
   password?: string;
   auto_approve: boolean;
   auto_approve_input: boolean;
+  auto_approve_transfer: boolean;
+  pty: boolean;           // the persistent shell runs in a real terminal
   status: ConnectionStatus;
   error?: string;
   created_at: string;
@@ -227,4 +229,112 @@ export interface CommandRunner {
   readRunOutput(connectionId: string, dir: string): Promise<string>;
   listRuns(connectionId: string): Promise<RemoteRunInfo[]>;
   stopRun(connectionId: string, info: RemoteRunInfo): Promise<void>;
+}
+
+// ─── File Transfer ───────────────────────────────────────────────────────────
+// Files move over SFTP on their own channel, so they never touch the persistent
+// shell: no quoting, no sentinel parsing, and no waiting for a running command.
+// Every AI-initiated transfer needs operator approval, like a command batch.
+
+export type TransferDirection = 'UPLOAD' | 'DOWNLOAD';
+
+export type TransferStatus =
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'RUNNING'
+  | 'COMPLETED'
+  | 'REJECTED'
+  | 'FAILED'
+  | 'STOPPED';
+
+// Where a file in the Vigil store came from.
+export type FileOrigin = 'OPERATOR' | 'INLINE' | 'LOCAL_PATH' | 'DOWNLOAD';
+
+export interface StoredFile {
+  id:             string;
+  name:           string;   // display name; the file on disk is named by id
+  size:           number;
+  sha256:         string;
+  mime?:          string;
+  origin:         FileOrigin;
+  connection_id?: string;   // set for DOWNLOAD — where it came from
+  remote_path?:   string;
+  created_at:     string;
+}
+
+export interface RemoteStat {
+  size:   number;
+  mtime:  string;
+  mode:   string;    // octal, e.g. '0644'
+  is_dir: boolean;
+}
+
+export interface Transfer {
+  id:            string;
+  direction:     TransferDirection;
+  connection_id: string;
+  source:        TokenSource;
+  description?:  string;
+  status:        TransferStatus;
+  file_id?:      string;   // payload (upload) or landing spot (download)
+  file_name:     string;
+  remote_path:   string;            // as requested, may contain ~ or be relative
+  resolved_remote_path?: string;    // after expansion on the host
+  mode?:         string;   // octal, applied on upload
+  overwrite:     boolean;
+  create_dirs:   boolean;
+  bytes_total?:  number;
+  bytes_done:    number;
+  remote_before?: RemoteStat | null;  // what an upload is about to replace
+  temp_path?:    string;   // in-flight .part file; set until rename or cleanup
+  error?:        TokenError;
+  created_at:    string;
+  updated_at:    string;
+  approved_at?:  string;
+  completed_at?: string;
+}
+
+export interface TransferRequest {
+  direction:     TransferDirection;
+  connection_id: string;
+  remote_path:   string;
+  file_id:       string;   // must already be in the store for an upload
+  description?:  string;
+  mode?:         string;
+  overwrite?:    boolean;
+  create_dirs?:  boolean;
+}
+
+export interface PutOptions {
+  mode?:       number;
+  createDirs?: boolean;
+  overwrite?:  boolean;
+  onProgress?: (done: number, total: number) => void;
+  isCancelled?: () => boolean;
+  // Called with the .part path before any bytes move, so it can be persisted
+  // and reclaimed later if this process never gets to clean it up.
+  onTemp?:     (tempPath: string) => void;
+}
+
+export interface GetOptions {
+  onProgress?: (done: number, total: number) => void;
+  isCancelled?: () => boolean;
+}
+
+// Injected into TransferManager — satisfied by the SSH registry.
+// Separate from CommandRunner: SFTP is its own channel and shares none of the
+// run-directory, stop-escalation or recovery machinery that commands need.
+export interface FileTransport {
+  ensureConnected(connectionId: string): Promise<void>;
+  // Expand the path and stat it in one channel — what the approval card needs.
+  inspectRemote(connectionId: string, remotePath: string): Promise<RemoteInspection>;
+  putFile(connectionId: string, localPath: string, remotePath: string, opts: PutOptions): Promise<void>;
+  getFile(connectionId: string, remotePath: string, localPath: string, opts: GetOptions): Promise<number>;
+  // Delete a leftover .part file. Refuses any path that isn't one.
+  removeRemoteTemp(connectionId: string, tempPath: string): Promise<void>;
+}
+
+export interface RemoteInspection {
+  resolved: string;
+  stat:     RemoteStat | null;   // null when nothing is there yet
 }
