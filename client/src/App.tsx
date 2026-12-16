@@ -11,7 +11,9 @@ import { ConnectionModal }   from './components/ConnectionModal'
 import { TransferCard }      from './components/TransferCard'
 import { FilesModal }        from './components/FilesModal'
 
-const API  = 'http://localhost:3000'
+// Production: the UI is served by the API server itself, so use the page's own origin
+// (works on any host). Vite dev server (:5173) still talks to the API on :3000.
+const API  = import.meta.env.DEV ? 'http://localhost:3000' : window.location.origin
 const socket = io(API)
 
 const ACTIVE_STATUSES   = ['PENDING_APPROVAL', 'APPROVED', 'RUNNING', 'WAITING_FOR_INPUT']
