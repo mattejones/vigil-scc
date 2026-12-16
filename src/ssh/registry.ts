@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import type { SFTPWrapper } from 'ssh2';
 import {
   getConnection,
   updateConnectionStatus,
@@ -8,24 +9,30 @@ import type {
   CommandRunner,
   ExecOptions,
   ExecResult,
+  FileTransport,
+  GetOptions,
+  PutOptions,
   RemoteRun,
+  RemoteInspection,
   RemoteRunInfo,
   StopCause,
 } from '../queue/types.js';
 import { CommandRun } from './command-run.js';
 import type { RunHooks } from './command-run.js';
+import * as files from './file-ops.js';
 import * as ops from './remote-ops.js';
 import type { Signal } from './remote-ops.js';
-import { isRunDir, isRunName } from './shell-protocol.js';
+import { PTY_MAX_LINE_BYTES, isRunDir, isRunName, ptyLineTooLong } from './shell-protocol.js';
 import { ShellSession, dbg } from './shell-session.js';
 import type { CloseOptions } from './shell-session.js';
 
 // Owns one ShellSession and at most one CommandRun per connection, and
-// implements the queue's CommandRunner on top of them.
+// implements the queue's CommandRunner plus the transfer manager's
+// FileTransport on top of them.
 //
 // Events: 'connection:connected' | 'connection:disconnected' (id),
 //         'connection:error' (id, err)
-export class SshRegistry extends EventEmitter implements CommandRunner {
+export class SshRegistry extends EventEmitter implements CommandRunner, FileTransport {
   private sessions   = new Map<string, ShellSession>();
   private connecting = new Map<string, Promise<ShellSession>>();
   private runs       = new Map<string, CommandRun>();
@@ -130,6 +137,14 @@ export class SshRegistry extends EventEmitter implements CommandRunner {
     const aborted = opts.isAborted?.();
     if (aborted) return { output: '', stderr: '', exit_code: -1, stopped_by: aborted };
 
+    if (session.pty && ptyLineTooLong(command)) {
+      return {
+        output: '', exit_code: -1,
+        stderr: `[vigil] not run: this is a PTY connection and a line of the command is longer than ` +
+                `${PTY_MAX_LINE_BYTES} bytes, which the terminal would truncate — put it in a script file instead`,
+      };
+    }
+
     const run = CommandRun.start(session, command, opts, this.runHooks);
     this.runs.set(connectionId, run);
     return run.result;
@@ -230,6 +245,61 @@ export class SshRegistry extends EventEmitter implements CommandRunner {
     }
 
     await this.cleanupRun(connectionId, info.dir);
+  }
+
+  // ─── File transfer (FileTransport) ─────────────────────────────────────────
+  // SFTP gets its own channel on the same connection, so assertIdle does not
+  // apply: a transfer must not queue behind a long-running command.
+
+  private async withSftp<T>(connectionId: string, fn: (sftp: SFTPWrapper) => Promise<T>): Promise<T> {
+    const sftp = await (await this.session(connectionId)).sftp();
+    try {
+      return await fn(sftp);
+    } finally {
+      try { sftp.end(); } catch { /* already closed, or ended to cancel */ }
+    }
+  }
+
+  async inspectRemote(connectionId: string, remotePath: string): Promise<RemoteInspection> {
+    return this.withSftp(connectionId, async (sftp) => {
+      const resolved = await files.resolveRemotePath(sftp, remotePath);
+      return { resolved, stat: await files.statPath(sftp, resolved) };
+    });
+  }
+
+  async putFile(connectionId: string, localPath: string, remotePath: string, opts: PutOptions): Promise<void> {
+    dbg(connectionId, `sftp put → ${remotePath}`);
+    try {
+      return await this.withSftp(connectionId, async (sftp) =>
+        files.uploadAtomic(sftp, localPath, await files.resolveRemotePath(sftp, remotePath), opts));
+    } catch (err) {
+      // Stopping an upload ends the SFTP channel it was running on, so its
+      // partial temp file needs a fresh channel to delete — otherwise a
+      // cancelled multi-gigabyte upload would leave the lot on the host.
+      if (err instanceof files.UploadFailedError && !err.tempRemoved) {
+        err.tempRemoved = await this
+          .withSftp(connectionId, (sftp) => files.removePath(sftp, err.tempPath))
+          // The connection itself is gone. The temp path stays on the transfer,
+          // and reconnect reconciliation picks it up.
+          .catch(() => false);
+      }
+      throw err;
+    }
+  }
+
+  // Delete a leftover .part file, refusing anything that isn't shaped like one.
+  async removeRemoteTemp(connectionId: string, tempPath: string): Promise<void> {
+    if (!files.isVigilTempPath(tempPath)) {
+      throw new Error(`[ssh] refusing to delete a path that is not a Vigil temp file: ${tempPath}`);
+    }
+    const gone = await this.withSftp(connectionId, (sftp) => files.removePath(sftp, tempPath));
+    if (!gone) throw new Error(`[ssh] could not delete ${tempPath}`);
+  }
+
+  async getFile(connectionId: string, remotePath: string, localPath: string, opts: GetOptions): Promise<number> {
+    dbg(connectionId, `sftp get ← ${remotePath}`);
+    return this.withSftp(connectionId, async (sftp) =>
+      files.download(sftp, await files.resolveRemotePath(sftp, remotePath), localPath, opts));
   }
 
   // ─── Status ────────────────────────────────────────────────────────────────

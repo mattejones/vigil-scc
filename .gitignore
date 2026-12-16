@@ -9,6 +9,9 @@ client/dist/
 # Environment
 .env
 
+# File store (uploads / downloads staged for transfer)
+data/files/
+
 # Database
 data/*.db
 data/*.db-shm

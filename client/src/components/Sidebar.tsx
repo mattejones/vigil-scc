@@ -108,6 +108,7 @@ function ConnRow({ conn, onEdit, onDelete, onConnect, onDisconnect, onToggleAuto
         <div className="conn-info">
           <div className="conn-name-row">
             <span className="conn-name" title={conn.name}>{conn.name}</span>
+            {conn.pty && <span className="recovered-badge" title="The session's shell runs in a real terminal">pty</span>}
             <div className="conn-actions">
               <button className="conn-btn-icon" onClick={onEdit} title="Edit">✎</button>
               <button

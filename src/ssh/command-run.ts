@@ -12,7 +12,8 @@ import type { ShellSession } from './shell-session.js';
 // tracked:   output goes to a run dir, tailed over a side channel
 // untracked: run dir unavailable, output comes back over the shell channel
 // recovered: reattached to a run whose original shell we no longer own
-export type RunMode  = 'tracked' | 'untracked' | 'recovered';
+// pty:       PTY connection — stdio is the terminal, output comes back over the shell channel
+export type RunMode  = 'tracked' | 'untracked' | 'recovered' | 'pty';
 type RunPhase        = 'starting' | 'running' | 'finishing' | 'done';
 
 export interface RunHooks {
@@ -67,8 +68,18 @@ export class CommandRun {
   // Launch a command in the session's shell. The command itself is written once
   // the shell has reported its run dir (see handleShellData).
   static start(session: ShellSession, command: string, opts: ExecOptions, hooks: RunHooks): CommandRun {
-    const run = new CommandRun(session, command, opts, hooks, 'tracked');
     dbg(session.connectionId, 'exec', command);
+
+    // A run dir would take the command's stdio off the terminal, defeating the PTY.
+    if (session.pty) {
+      const run = new CommandRun(session, command, opts, hooks, 'pty');
+      run.phase = 'running';
+      session.write(protocol.ptyCommandLine(command, run.sentinel));
+      run.armTimers(true);
+      return run;
+    }
+
+    const run = new CommandRun(session, command, opts, hooks, 'tracked');
     session.write(protocol.prepareRunLine(opts.name, run.sentinel));
     run.armTimers(true);
     return run;
@@ -124,7 +135,7 @@ export class CommandRun {
 
     const end = protocol.parseRunEnd(this.shellBuf, this.sentinel);
 
-    if (this.mode === 'untracked') {
+    if (this.mode === 'untracked' || this.mode === 'pty') {
       if (end) {
         this.appendText(this.shellBuf.slice(0, end.index));
         this.shellBuf = '';
@@ -308,10 +319,17 @@ export class CommandRun {
 
   async sendInput(data: string, eof: boolean): Promise<void> {
     if (this.phase !== 'running') throw new Error('no running command to send input to');
-    if (!this.remote) throw new Error('this command is running without a run directory; input is not supported');
 
-    if (data) await ops.writeStdin(this.session, this.remote, data);
-    if (eof)  await ops.closeStdin(this.session, this.remote);
+    if (this.mode === 'pty') {
+      // Typed into the terminal: newline is Enter (CR), EOF is Ctrl+D.
+      const keys = data.replace(/\r?\n/g, '\r') + (eof ? '\x04' : '');
+      if (keys) this.session.write(keys);
+    } else {
+      if (!this.remote) throw new Error('this command is running without a run directory; input is not supported');
+
+      if (data) await ops.writeStdin(this.session, this.remote, data);
+      if (eof)  await ops.closeStdin(this.session, this.remote);
+    }
 
     this.lastOutputAt = Date.now();
     this.setWaiting(false);
@@ -319,7 +337,8 @@ export class CommandRun {
 
   // Poll (while idle) whether the command is blocked reading stdin.
   private checkIdle(): void {
-    if (this.phase !== 'running' || !this.remote || this.probing || this.waiting || this.stopping) return;
+    if (this.phase !== 'running' || this.probing || this.waiting || this.stopping) return;
+    if (!this.remote && this.mode !== 'pty') return;
 
     const idleMs = config.inputIdleMs;
     const now    = Date.now();
@@ -329,7 +348,11 @@ export class CommandRun {
     this.probing     = true;
     this.lastProbeAt = now;
 
-    ops.probeStdin(this.session, this.remote)
+    const probe = this.remote
+      ? ops.probeStdin(this.session, this.remote.shell_pid, { runDir: this.remote.dir })
+      : ops.probeStdin(this.session, this.session.shellPid, 'tty');
+
+    probe
       .then((state) => {
         if (this.phase !== 'running' || this.waiting) return;
         if (Date.now() - this.lastOutputAt < idleMs) return; // output arrived meanwhile

@@ -10,6 +10,7 @@ import { fileURLToPath } from 'url';
 import { initDb } from './queue/store.js';
 import { queue } from './queue/queue.js';
 import { initSsh } from './ssh/index.js';
+import { transfers } from './transfer/index.js';
 import { mcpRouter } from './mcp/router.js';
 import { apiRouter } from './api/router.js';
 
@@ -23,7 +24,8 @@ const MCP_PORT = parseInt(process.env.MCP_PORT ?? '3001');
 
 initDb();
 initSsh();
-queue.init();   // after initSsh: reattaches to runs that were in flight at shutdown
+queue.init();       // after initSsh: reattaches to runs that were in flight at shutdown
+transfers.init();   // fails transfers caught mid-flight by the restart (SFTP can't reattach)
 
 // ─── Web UI server (port 3000) ────────────────────────────────────────────────
 
@@ -75,6 +77,15 @@ const bridgedEvents = [
   'token:input:requested',
   'token:input:resolved',
   'token:recovered',
+  'transfer:created',
+  'transfer:approved',
+  'transfer:rejected',
+  'transfer:started',
+  'transfer:progress',
+  'transfer:completed',
+  'transfer:failed',
+  'file:created',
+  'file:deleted',
   'connection:connected',
   'connection:disconnected',
   'connection:error',

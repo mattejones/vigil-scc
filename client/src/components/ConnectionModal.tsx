@@ -19,6 +19,8 @@ interface FormState {
   password:     string
   auto_approve: boolean
   auto_approve_input: boolean
+  auto_approve_transfer: boolean
+  pty:          boolean
 }
 
 type TestState = { status: 'idle' } | { status: 'testing' } | { status: 'ok' } | { status: 'fail'; error: string }
@@ -36,6 +38,8 @@ export function ConnectionModal({ connection, onClose, onSaved }: Props) {
     password:     '',
     auto_approve: connection?.auto_approve ?? false,
     auto_approve_input: connection?.auto_approve_input ?? false,
+    auto_approve_transfer: connection?.auto_approve_transfer ?? false,
+    pty:          connection?.pty ?? false,
   })
 
   const [test,   setTest]   = useState<TestState>({ status: 'idle' })
@@ -99,6 +103,8 @@ export function ConnectionModal({ connection, onClose, onSaved }: Props) {
         auth_type:    form.auth_type,
         auto_approve: form.auto_approve,
         auto_approve_input: form.auto_approve_input,
+        auto_approve_transfer: form.auto_approve_transfer,
+        pty:          form.pty,
       }
       // Only send credentials if provided (edit: leave blank to keep existing).
       if (form.auth_type === 'key'      && form.private_key) body.private_key = form.private_key
@@ -207,6 +213,29 @@ export function ConnectionModal({ connection, onClose, onSaved }: Props) {
               <div>
                 <div className="toggle-label">Auto-approve input</div>
                 <div className="toggle-hint">Let the AI answer prompts from running commands (e.g. "Continue? [Y/n]") without approving each response. Implied by auto-approve.</div>
+              </div>
+            </label>
+          </div>
+
+          <div className="form-field">
+            <label className="toggle-row">
+              <input type="checkbox" checked={form.auto_approve || form.auto_approve_transfer}
+                disabled={form.auto_approve}
+                onChange={handleInputChange('auto_approve_transfer')} />
+              <div>
+                <div className="toggle-label">Auto-approve file transfers</div>
+                <div className="toggle-hint">Let the AI upload and download files over SFTP without approving each one. Uploads can still only overwrite a file when the AI asks to. Implied by auto-approve.</div>
+              </div>
+            </label>
+          </div>
+
+          <div className="form-field">
+            <label className="toggle-row">
+              <input type="checkbox" checked={form.pty}
+                onChange={handleInputChange('pty')} />
+              <div>
+                <div className="toggle-label">Run in PTY</div>
+                <div className="toggle-hint">Run the session's shell in a real terminal, for tools like asciinema or script. cwd/env still carry between commands. stderr is merged into output, and a command in flight when Vigil restarts or the connection drops can't be recovered. Changing this reconnects the session.</div>
               </div>
             </label>
           </div>

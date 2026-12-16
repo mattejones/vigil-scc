@@ -43,6 +43,23 @@ export function makeSentinel(): string {
 // root of the process tree we signal when stopping commands.
 export const HANDSHAKE_LINE = 'set +xv 2>/dev/null; trap : INT; echo "VIGIL_READY:$$"\n';
 
+// PTY connections: the login shell is interactive, so first turn it into
+// something scriptable — no echo, no line editor (readline/ZLE echo input
+// themselves), no job control (keeps commands in the shell's process group so
+// Stop works the same), no prompts or history, and no exit on a stray Ctrl+D.
+// Options go through `command` so an unknown one isn't fatal to the line; they
+// must NOT go through eval — bash stalls if readline is switched off inside eval.
+// Only zsh's array syntax (a parse error elsewhere) needs eval.
+// The echoed copy of this line can't match parseHandshake: `$$` isn't digits.
+export const PTY_HANDSHAKE_LINE =
+  'stty -echo 2>/dev/null; ' +
+  'command set +o emacs 2>/dev/null; command set +o vi 2>/dev/null; command set +o history 2>/dev/null; ' +
+  'unsetopt zle 2>/dev/null; ' +
+  `[ -n "$ZSH_VERSION" ] && eval 'precmd_functions=(); preexec_functions=()'; unset -f precmd preexec 2>/dev/null; ` +
+  'command set +m 2>/dev/null; command set -o ignoreeof 2>/dev/null; unset HISTFILE; ' +
+  'PS1= PS2= PS4= PROMPT_COMMAND= RPROMPT=; ' +
+  HANDSHAKE_LINE;
+
 export function parseHandshake(buf: string): number | null {
   const match = buf.match(/VIGIL_READY:(\d+)\r?\n/);
   return match ? parseInt(match[1], 10) : null;
@@ -107,6 +124,22 @@ export function trackedCommandLine(command: string, sentinel: string): string {
 // Fallback when no run dir could be created: output comes back over the channel.
 export function untrackedCommandLine(command: string, sentinel: string): string {
   return `${wrapFunction(command)} 2>&1; __ve=$?; trap : INT; echo "${sentinel}:END:$__ve:0"\n`;
+}
+
+// PTY connections: the command runs in the shell's foreground with the terminal
+// as its stdio. Ctrl+U first discards any partial line left in the terminal's
+// input buffer (e.g. input sent as the previous command exited). Afterwards the
+// terminal is reset — a command may leave echo on or raw mode set — before the
+// END marker, so the next line we write is never echoed into output.
+export function ptyCommandLine(command: string, sentinel: string): string {
+  return `\x15${wrapFunction(command)}; __ve=$?; trap : INT; stty sane -echo 2>/dev/null; echo "${sentinel}:END:$__ve:0"\n`;
+}
+
+// Canonical-mode terminals cap a line at 4095 bytes; leave room for the wrapper.
+export const PTY_MAX_LINE_BYTES = 3900;
+
+export function ptyLineTooLong(command: string): boolean {
+  return command.split('\n').some((line) => Buffer.byteLength(line, 'utf8') > PTY_MAX_LINE_BYTES);
 }
 
 export function parseRunEnd(buf: string, sentinel: string): { exitCode: number; index: number } | null {

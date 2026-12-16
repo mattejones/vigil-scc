@@ -71,15 +71,23 @@ export type StdinState = 'WAITING' | 'BUSY' | 'UNKNOWN';
 
 // Is any process in the command's tree (or the shell itself, for builtins like
 // `read`) blocked reading the run's stdin FIFO? UNKNOWN when /proc can't tell.
-export async function probeStdin(session: ShellSession, remote: RemoteRun): Promise<StdinState> {
-  const name = runDirName(remote.dir);
+// `stdin` selects which processes count: those reading the run's FIFO, or (PTY
+// connections) any process whose stdin is a terminal — the shell itself only
+// reads one while a builtin such as `read` is waiting, since commands are
+// written after the previous one has finished.
+export async function probeStdin(
+  session: ShellSession,
+  root: number,
+  stdin: { runDir: string } | 'tty',
+): Promise<StdinState> {
+  const pattern = stdin === 'tty' ? '/dev/pts/*|/dev/tty*' : `*/${runDirName(stdin.runDir)}/in*`;
 
   const res = await session.exec([
     DESCENDANTS_FN,
     `found=0; known=0`,
-    `for p in ${remote.shell_pid} $(vigil_desc ${remote.shell_pid}); do`,
+    `for p in ${root} $(vigil_desc ${root}); do`,
     `  l=$(readlink /proc/$p/fd/0 2>/dev/null) || continue`,
-    `  case "$l" in */${name}/in*) ;; *) continue;; esac`,
+    `  case "$l" in ${pattern}) ;; *) continue;; esac`,
     `  found=1`,
     `  w=$(cat /proc/$p/wchan 2>/dev/null); s=$(cut -d' ' -f1,2 /proc/$p/syscall 2>/dev/null)`,
     `  case "$w" in *pipe_read*|*pipe_wait*) echo WAITING; exit 0;; esac`,

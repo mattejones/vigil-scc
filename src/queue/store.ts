@@ -3,6 +3,9 @@ import { v4 as uuidv4 } from 'uuid';
 import path from 'path';
 import fs from 'fs';
 import type {
+  StoredFile,
+  Transfer,
+  TransferStatus,
   Token,
   TokenStatus,
   TokenError,
@@ -72,9 +75,48 @@ export function initDb(): void {
       created_at    TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS stored_files (
+      id            TEXT PRIMARY KEY,
+      name          TEXT NOT NULL,
+      size          INTEGER NOT NULL,
+      sha256        TEXT NOT NULL,
+      mime          TEXT,
+      origin        TEXT NOT NULL,
+      connection_id TEXT,
+      remote_path   TEXT,
+      created_at    TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS transfers (
+      id             TEXT PRIMARY KEY,
+      direction      TEXT NOT NULL,
+      connection_id  TEXT NOT NULL,
+      source         TEXT NOT NULL DEFAULT 'AI',
+      description    TEXT,
+      status         TEXT NOT NULL DEFAULT 'PENDING_APPROVAL',
+      file_id        TEXT,
+      file_name      TEXT NOT NULL,
+      remote_path    TEXT NOT NULL,
+      resolved_remote_path TEXT,
+      mode           TEXT,
+      overwrite      INTEGER NOT NULL DEFAULT 0,
+      create_dirs    INTEGER NOT NULL DEFAULT 0,
+      bytes_total    INTEGER,
+      bytes_done     INTEGER NOT NULL DEFAULT 0,
+      remote_before  TEXT,
+      temp_path      TEXT,
+      error          TEXT,
+      created_at     TEXT NOT NULL,
+      updated_at     TEXT NOT NULL,
+      approved_at    TEXT,
+      completed_at   TEXT
+    );
+
     CREATE INDEX IF NOT EXISTS idx_tokens_status        ON tokens(status);
     CREATE INDEX IF NOT EXISTS idx_tokens_connection    ON tokens(connection_id);
     CREATE INDEX IF NOT EXISTS idx_session_events_conn  ON session_events(connection_id);
+    CREATE INDEX IF NOT EXISTS idx_transfers_status     ON transfers(status);
+    CREATE INDEX IF NOT EXISTS idx_transfers_connection ON transfers(connection_id);
   `);
 
   // Migrations — safe to run on every startup.
@@ -84,6 +126,9 @@ export function initDb(): void {
     `ALTER TABLE tokens ADD COLUMN waiting_for_input TEXT`,
     `ALTER TABLE tokens ADD COLUMN input_requests TEXT NOT NULL DEFAULT '[]'`,
     `ALTER TABLE tokens ADD COLUMN recovered INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE connections ADD COLUMN pty INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE connections ADD COLUMN auto_approve_transfer INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE transfers ADD COLUMN temp_path TEXT`,
   ];
   for (const sql of migrations) {
     try { db.exec(sql); } catch { /* column already exists */ }
@@ -266,6 +311,8 @@ function rowToConnection(row: Record<string, unknown>): Connection {
     password:          row.password as string | undefined,
     auto_approve:      Boolean(row.auto_approve),
     auto_approve_input: Boolean(row.auto_approve_input),
+    auto_approve_transfer: Boolean(row.auto_approve_transfer),
+    pty:               Boolean(row.pty),
     status:            row.status as Connection['status'],
     error:             row.error as string | undefined,
     created_at:        row.created_at as string,
@@ -274,8 +321,8 @@ function rowToConnection(row: Record<string, unknown>): Connection {
 }
 
 export function createConnection(
-  params: Omit<Connection, 'id' | 'status' | 'created_at' | 'auto_approve' | 'auto_approve_input'>
-    & { auto_approve?: boolean; auto_approve_input?: boolean }
+  params: Omit<Connection, 'id' | 'status' | 'created_at' | 'auto_approve' | 'auto_approve_input' | 'auto_approve_transfer' | 'pty'>
+    & { auto_approve?: boolean; auto_approve_input?: boolean; auto_approve_transfer?: boolean; pty?: boolean }
 ): Connection {
   const conn: Connection = {
     id:                 uuidv4(),
@@ -283,21 +330,25 @@ export function createConnection(
     created_at:         now(),
     auto_approve:       false,
     auto_approve_input: false,
+    auto_approve_transfer: false,
+    pty:                false,
     ...params,
   };
 
-  const { auto_approve, auto_approve_input, ...rest } = conn;
+  const { auto_approve, auto_approve_input, auto_approve_transfer, pty, ...rest } = conn;
   getDb().prepare(`
     INSERT INTO connections
-      (id, name, host, port, username, auth_type, private_key, password, auto_approve, auto_approve_input, status, created_at)
+      (id, name, host, port, username, auth_type, private_key, password, auto_approve, auto_approve_input, auto_approve_transfer, pty, status, created_at)
     VALUES
-      (@id, @name, @host, @port, @username, @auth_type, @private_key, @password, @auto_approve, @auto_approve_input, @status, @created_at)
+      (@id, @name, @host, @port, @username, @auth_type, @private_key, @password, @auto_approve, @auto_approve_input, @auto_approve_transfer, @pty, @status, @created_at)
   `).run({
     private_key: null,
     password:    null,
     ...rest,
     auto_approve:       auto_approve ? 1 : 0,
     auto_approve_input: auto_approve_input ? 1 : 0,
+    auto_approve_transfer: auto_approve_transfer ? 1 : 0,
+    pty:                pty ? 1 : 0,
   });
 
   return conn;
@@ -317,7 +368,7 @@ export function listConnections(): Connection[] {
 
 export function updateConnection(
   id: string,
-  patch: Partial<Pick<Connection, 'name' | 'host' | 'port' | 'username' | 'auth_type' | 'private_key' | 'password' | 'auto_approve' | 'auto_approve_input'>>
+  patch: Partial<Pick<Connection, 'name' | 'host' | 'port' | 'username' | 'auth_type' | 'private_key' | 'password' | 'auto_approve' | 'auto_approve_input' | 'auto_approve_transfer' | 'pty'>>
 ): Connection {
   const conn = getConnection(id);
   if (!conn) throw new Error(`[db] connection ${id} not found`);
@@ -328,7 +379,7 @@ export function updateConnection(
     UPDATE connections
     SET name=@name, host=@host, port=@port, username=@username,
         auth_type=@auth_type, private_key=@private_key, password=@password, auto_approve=@auto_approve,
-        auto_approve_input=@auto_approve_input
+        auto_approve_input=@auto_approve_input, auto_approve_transfer=@auto_approve_transfer, pty=@pty
     WHERE id=@id
   `).run({
     id,
@@ -341,6 +392,8 @@ export function updateConnection(
     password:     merged.password ?? null,
     auto_approve: merged.auto_approve ? 1 : 0,
     auto_approve_input: merged.auto_approve_input ? 1 : 0,
+    auto_approve_transfer: merged.auto_approve_transfer ? 1 : 0,
+    pty:          merged.pty ? 1 : 0,
   });
 
   return getConnection(id)!;
@@ -388,4 +441,221 @@ export function getSessionEvents(connectionId: string, limit = 200): SessionEven
   return getDb().prepare(`
     SELECT * FROM session_events WHERE connection_id = ? ORDER BY created_at DESC LIMIT ?
   `).all(connectionId, limit) as SessionEvent[];
+}
+
+// ─── Stored Files ─────────────────────────────────────────────────────────────
+// Metadata for the Vigil file store. The bytes live on disk under
+// FILE_STORE_DIR named by id — see src/files/store.ts.
+
+function rowToStoredFile(row: Record<string, unknown>): StoredFile {
+  return {
+    id:            row.id as string,
+    name:          row.name as string,
+    size:          row.size as number,
+    sha256:        row.sha256 as string,
+    mime:          row.mime as string | undefined,
+    origin:        row.origin as StoredFile['origin'],
+    connection_id: row.connection_id as string | undefined,
+    remote_path:   row.remote_path as string | undefined,
+    created_at:    row.created_at as string,
+  };
+}
+
+export function createStoredFile(
+  params: Omit<StoredFile, 'id' | 'created_at'> & { id?: string }
+): StoredFile {
+  const file: StoredFile = {
+    created_at: now(),
+    ...params,
+    id: params.id ?? uuidv4(),
+  };
+
+  getDb().prepare(`
+    INSERT INTO stored_files (id, name, size, sha256, mime, origin, connection_id, remote_path, created_at)
+    VALUES (@id, @name, @size, @sha256, @mime, @origin, @connection_id, @remote_path, @created_at)
+  `).run({
+    ...file,
+    mime:          file.mime          ?? null,
+    connection_id: file.connection_id ?? null,
+    remote_path:   file.remote_path   ?? null,
+  });
+
+  return file;
+}
+
+export function getStoredFile(id: string): StoredFile | undefined {
+  const row = getDb().prepare('SELECT * FROM stored_files WHERE id = ?').get(id) as
+    Record<string, unknown> | undefined;
+  return row ? rowToStoredFile(row) : undefined;
+}
+
+export function listStoredFiles(limit = 200): StoredFile[] {
+  const rows = getDb().prepare(
+    'SELECT * FROM stored_files ORDER BY created_at DESC LIMIT ?'
+  ).all(limit) as Record<string, unknown>[];
+  return rows.map(rowToStoredFile);
+}
+
+export function deleteStoredFile(id: string): void {
+  getDb().prepare('DELETE FROM stored_files WHERE id = ?').run(id);
+}
+
+// ─── Transfers ────────────────────────────────────────────────────────────────
+
+function rowToTransfer(row: Record<string, unknown>): Transfer {
+  return {
+    id:            row.id as string,
+    direction:     row.direction as Transfer['direction'],
+    connection_id: row.connection_id as string,
+    source:        row.source as TokenSource,
+    description:   row.description as string | undefined,
+    status:        row.status as TransferStatus,
+    file_id:       row.file_id as string | undefined,
+    file_name:     row.file_name as string,
+    remote_path:   row.remote_path as string,
+    resolved_remote_path: row.resolved_remote_path as string | undefined,
+    mode:          row.mode as string | undefined,
+    overwrite:     Boolean(row.overwrite),
+    create_dirs:   Boolean(row.create_dirs),
+    bytes_total:   row.bytes_total as number | undefined,
+    bytes_done:    row.bytes_done as number,
+    remote_before: row.remote_before ? JSON.parse(row.remote_before as string) : undefined,
+    temp_path:     row.temp_path as string | undefined,
+    error:         row.error         ? JSON.parse(row.error as string)         : undefined,
+    created_at:    row.created_at as string,
+    updated_at:    row.updated_at as string,
+    approved_at:   row.approved_at as string | undefined,
+    completed_at:  row.completed_at as string | undefined,
+  };
+}
+
+export function createTransfer(
+  params: Omit<Transfer, 'id' | 'status' | 'bytes_done' | 'created_at' | 'updated_at'>
+    & { status?: TransferStatus }
+): Transfer {
+  const ts = now();
+  const transfer: Transfer = {
+    status:     'PENDING_APPROVAL',
+    ...params,
+    id:         uuidv4(),
+    bytes_done: 0,
+    created_at: ts,
+    updated_at: ts,
+  };
+
+  getDb().prepare(`
+    INSERT INTO transfers
+      (id, direction, connection_id, source, description, status, file_id, file_name,
+       remote_path, resolved_remote_path, mode, overwrite, create_dirs,
+       bytes_total, bytes_done, remote_before, temp_path, error, created_at, updated_at, approved_at, completed_at)
+    VALUES
+      (@id, @direction, @connection_id, @source, @description, @status, @file_id, @file_name,
+       @remote_path, @resolved_remote_path, @mode, @overwrite, @create_dirs,
+       @bytes_total, @bytes_done, @remote_before, @temp_path, @error, @created_at, @updated_at, @approved_at, @completed_at)
+  `).run({
+    ...transfer,
+    description:   transfer.description   ?? null,
+    file_id:       transfer.file_id       ?? null,
+    resolved_remote_path: transfer.resolved_remote_path ?? null,
+    mode:          transfer.mode          ?? null,
+    overwrite:     transfer.overwrite   ? 1 : 0,
+    create_dirs:   transfer.create_dirs ? 1 : 0,
+    bytes_total:   transfer.bytes_total   ?? null,
+    remote_before: transfer.remote_before ? JSON.stringify(transfer.remote_before) : null,
+    temp_path:     transfer.temp_path      ?? null,
+    error:         transfer.error         ? JSON.stringify(transfer.error)         : null,
+    approved_at:   transfer.approved_at   ?? null,
+    completed_at:  transfer.completed_at  ?? null,
+  });
+
+  return transfer;
+}
+
+export function getTransfer(id: string): Transfer | undefined {
+  const row = getDb().prepare('SELECT * FROM transfers WHERE id = ?').get(id) as
+    Record<string, unknown> | undefined;
+  return row ? rowToTransfer(row) : undefined;
+}
+
+export function listTransfers(statuses?: TransferStatus[], limit = 200): Transfer[] {
+  const db = getDb();
+  const placeholders = statuses?.length ? statuses.map(() => '?').join(', ') : '';
+  const rows = statuses?.length
+    ? db.prepare(
+        `SELECT * FROM transfers WHERE status IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
+      ).all(...statuses, limit)
+    : db.prepare('SELECT * FROM transfers ORDER BY created_at DESC LIMIT ?').all(limit);
+  return (rows as Record<string, unknown>[]).map(rowToTransfer);
+}
+
+export function listTransfersForConnection(
+  connectionId: string,
+  statuses: TransferStatus[]
+): Transfer[] {
+  const placeholders = statuses.map(() => '?').join(', ');
+  const rows = getDb().prepare(
+    `SELECT * FROM transfers WHERE connection_id = ? AND status IN (${placeholders})
+     ORDER BY created_at DESC`
+  ).all(connectionId, ...statuses) as Record<string, unknown>[];
+  return rows.map(rowToTransfer);
+}
+
+// Patch a transfer in place. Only the named columns are written, so a progress
+// update doesn't have to re-serialise the whole row.
+export function updateTransfer(
+  id: string,
+  patch: Partial<Pick<Transfer,
+    'status' | 'bytes_done' | 'bytes_total' | 'resolved_remote_path' |
+    'remote_before' | 'temp_path' | 'error' | 'file_id' | 'approved_at' | 'completed_at'>>
+): Transfer {
+  const cols: string[] = ['updated_at = @updated_at'];
+  const params: Record<string, unknown> = { id, updated_at: now() };
+
+  const scalars = [
+    'status', 'bytes_done', 'bytes_total', 'resolved_remote_path',
+    'temp_path', 'file_id', 'approved_at', 'completed_at',
+  ] as const;
+  for (const key of scalars) {
+    if (key in patch) {
+      cols.push(`${key} = @${key}`);
+      params[key] = patch[key] ?? null;
+    }
+  }
+  for (const key of ['remote_before', 'error'] as const) {
+    if (key in patch) {
+      cols.push(`${key} = @${key}`);
+      params[key] = patch[key] ? JSON.stringify(patch[key]) : null;
+    }
+  }
+
+  getDb().prepare(`UPDATE transfers SET ${cols.join(', ')} WHERE id = @id`).run(params);
+
+  const updated = getTransfer(id);
+  if (!updated) throw new Error(`[db] transfer ${id} not found`);
+  return updated;
+}
+
+// Transfers left mid-flight by a shutdown. SFTP has no run directory to
+// reattach to, so they can only be failed.
+export function reconcileStaleTransfers(): number {
+  const ts = now();
+  return getDb().prepare(`
+    UPDATE transfers
+    SET status = 'FAILED',
+        error  = '{"reason":"SERVER_RESTART"}',
+        updated_at = ?,
+        completed_at = ?
+    WHERE status IN ('APPROVED', 'RUNNING')
+  `).run(ts, ts).changes;
+}
+
+// Transfers whose .part file may still be sitting on the host: this process
+// never managed to delete it (the connection went away, or Vigil restarted).
+export function listTransfersWithTempFiles(connectionId: string): Transfer[] {
+  const rows = getDb().prepare(`
+    SELECT * FROM transfers
+    WHERE connection_id = ? AND temp_path IS NOT NULL
+    ORDER BY created_at ASC
+  `).all(connectionId) as Record<string, unknown>[];
+  return rows.map(rowToTransfer);
 }
