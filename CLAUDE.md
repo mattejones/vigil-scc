@@ -172,6 +172,16 @@ Manual equivalent: `npm run dev` in the root and `npm run dev` in `client/`.
 
 **Debug SSH output:** Add `DEBUG_SSH=true` to `.env` to log raw shell data.
 
+## Running in Docker
+
+`docker compose up -d --build`. The image is Debian-based (`node:20-bookworm-slim`),
+not alpine: `better-sqlite3` has no musl prebuild for Node 20, and alpine has no
+toolchain for the node-gyp fallback. The `deps` stage carries python3/make/g++ as a
+fallback; the runner copies pruned `node_modules` from it rather than re-running
+`npm ci`. Vigil has no auth — if the container is reachable beyond localhost, restrict
+3000/3001 at the host firewall. Note Docker-published ports bypass ufw; on a ufw host
+use `network_mode: host` (compose override) so the INPUT rules apply.
+
 **Execution env vars** (see `.env.example`): `CMD_TIMEOUT_MS` (0 = none),
 `INTERRUPT_GRACE_MS`, `INPUT_IDLE_MS`, `OUTPUT_MAX_BYTES`, `VIGIL_REMOTE_DIR`,
 `RECOVERY_TIMEOUT_MS`, `SSH_KEEPALIVE_INTERVAL_MS`, `SSH_KEEPALIVE_COUNT_MAX`,
