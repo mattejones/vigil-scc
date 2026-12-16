@@ -1,7 +1,7 @@
 import { useState, useEffect } from 'react'
 import type { Connection } from '../types'
 
-const API = 'http://localhost:3000'
+const API = import.meta.env.DEV ? 'http://localhost:3000' : window.location.origin
 
 interface Props {
   connection?: Connection  // undefined → create mode

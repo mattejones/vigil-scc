@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { Connection, StoredFile, TransferPayload } from '../types'
 import { formatBytes } from './TransferCard'
 
-const API = 'http://localhost:3000'
+const API = import.meta.env.DEV ? 'http://localhost:3000' : window.location.origin
 
 interface Props {
   files:       StoredFile[]
